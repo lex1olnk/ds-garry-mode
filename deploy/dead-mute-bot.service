@@ -1,0 +1,18 @@
+[Unit]
+Description=Dead Mute Discord bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=deadmute
+Group=deadmute
+WorkingDirectory=/opt/gmod-dead-mute/bot
+EnvironmentFile=/opt/gmod-dead-mute/deploy/.env
+Environment=STATE_FILE=/opt/gmod-dead-mute/data/state.json
+ExecStart=/opt/gmod-dead-mute/.venv/bin/python /opt/gmod-dead-mute/bot/bot.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

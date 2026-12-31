@@ -6,26 +6,29 @@
 
 - Хост игры может меняться: аддон ставится каждый игрок себе, а не на сервер игры.
 - Голос — в Discord. Бот не заходит в голосовой канал, ему нужно только право «Mute Members».
-- Нужен один VPS с поддоменом (у автора — Beget VPS).
+- Бот — один Python-скрипт (около 60 МБ RAM). Docker не обязателен: на VPS его держит `systemd`,
+  а HTTPS даёт `nginx`. Docker-вариант оставлен как альтернатива.
 
 ## Структура
 
 ```
 gmod-dead-mute/
-├─ bot/                  # Discord-бот + HTTP-приёмник (Python)
+├─ bot/                        # Discord-бот + HTTP-приёмник (Python)
 │  ├─ bot.py
 │  ├─ requirements.txt
-│  ├─ Dockerfile
+│  ├─ Dockerfile               # необязательно (только для Docker-варианта)
 │  └─ .dockerignore
-├─ addon/dead_mute/      # клиентский аддон GMod
+├─ addon/dead_mute/            # клиентский аддон GMod
 │  └─ lua/autorun/client/dead_mute.lua
 ├─ deploy/
-│  ├─ docker-compose.yml # bot + Caddy (авто-HTTPS)
-│  ├─ Caddyfile
-│  └─ .env.example
+│  ├─ dead-mute-bot.service    # systemd-сервис (основной способ)
+│  ├─ nginx.dead-mute.conf     # reverse proxy + HTTPS
+│  ├─ .env.example
+│  ├─ docker-compose.yml       # альтернатива: Docker + Caddy
+│  └─ Caddyfile
 └─ scripts/
-   ├─ test_event.ps1     # проверка события вручную (Windows)
-   └─ test_event.sh      # то же для bash
+   ├─ test_event.ps1           # проверка события вручную (Windows)
+   └─ test_event.sh            # то же для bash
 ```
 
 ## Как работает
@@ -51,21 +54,55 @@ gmod-dead-mute/
    Для этого включи Режим разработчика: Настройки Discord → Дополнительно → Режим разработчика.
 5. Каждый игрок копирует свой ID пользователя (правый клик по себе → «Копировать ID пользователя»).
 
-## Шаг 2. VPS и поддомен
+## Шаг 2. VPS без Docker (systemd + nginx)
+
+Команды для Ubuntu/Debian. Нужны права `sudo` на VPS.
 
 1. В DNS добавь A-запись, например `bot.example.com` → IP твоего VPS.
-   На VPS должны быть открыты порты **80** и **443** (Caddy сам получит HTTPS-сертификат).
-2. На VPS, в папке `deploy`:
+   На VPS открой порты **80** и **443** (если включён ufw: `sudo ufw allow 'Nginx Full'`).
+2. Подключись к VPS по SSH и выполни:
 
    ```bash
-   cp .env.example .env
-   nano .env          # DISCORD_TOKEN, GUILD_ID, AUTH_TOKEN, DOMAIN
-   docker compose up -d --build
-   docker compose logs -f bot
+   sudo apt update
+   sudo apt install -y python3 python3-venv git nginx certbot python3-certbot-nginx
+
+   sudo git clone https://github.com/lex1olnk/ds-garry-mode.git /opt/gmod-dead-mute
+   sudo useradd --system --home /opt/gmod-dead-mute --shell /usr/sbin/nologin deadmute
+   sudo mkdir -p /opt/gmod-dead-mute/data
+   sudo chown -R deadmute:deadmute /opt/gmod-dead-mute
+
+   sudo python3 -m venv /opt/gmod-dead-mute/.venv
+   sudo /opt/gmod-dead-mute/.venv/bin/pip install -r /opt/gmod-dead-mute/bot/requirements.txt
+
+   sudo cp /opt/gmod-dead-mute/deploy/.env.example /opt/gmod-dead-mute/deploy/.env
+   sudo nano /opt/gmod-dead-mute/deploy/.env   # DISCORD_TOKEN, GUILD_ID, AUTH_TOKEN, DOMAIN
+   sudo chown deadmute:deadmute /opt/gmod-dead-mute/deploy/.env
+   sudo chmod 600 /opt/gmod-dead-mute/deploy/.env
    ```
 
-   В логе должно появиться `Discord ready as ...` и `HTTP listening on 0.0.0.0:8080`.
-3. Проверка:
+3. nginx (если на VPS уже есть сайт — просто добавь этот server-блок рядом):
+
+   ```bash
+   sudo cp /opt/gmod-dead-mute/deploy/nginx.dead-mute.conf /etc/nginx/sites-available/dead-mute
+   sudo nano /etc/nginx/sites-available/dead-mute   # замени bot.example.com на свой поддомен
+   sudo ln -sf /etc/nginx/sites-available/dead-mute /etc/nginx/sites-enabled/dead-mute
+   sudo nginx -t && sudo systemctl reload nginx
+   sudo certbot --nginx -d bot.example.com
+   ```
+
+4. Запусти бота как сервис (он будет сам подниматься после перезагрузки VPS и падений):
+
+   ```bash
+   sudo cp /opt/gmod-dead-mute/deploy/dead-mute-bot.service /etc/systemd/system/
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now dead-mute-bot
+   sudo systemctl status dead-mute-bot --no-pager
+   journalctl -u dead-mute-bot -f
+   ```
+
+   В логе должно появиться `Discord ready as ...` и `HTTP listening on 127.0.0.1:8080`.
+
+5. Проверка:
 
    ```bash
    curl https://bot.example.com/health
@@ -74,21 +111,25 @@ gmod-dead-mute/
 
    Адрес для аддона: `https://bot.example.com/event`.
 
-> Если 80/443 на VPS уже заняты другим сайтом, запускай только бота:
-> `docker compose up -d --build bot` (сервис Caddy не запускай), а существующим nginx проксируй
-> `https://bot.example.com` на `http://127.0.0.1:8080` (бот опубликован только на localhost):
->
-> ```nginx
-> server {
->     listen 80;
->     server_name bot.example.com;
->     location / {
->         proxy_pass http://127.0.0.1:8080;
->     }
-> }
-> ```
->
-> и выпусти сертификат: `certbot --nginx -d bot.example.com`.
+Обновление бота в будущем:
+
+```bash
+cd /opt/gmod-dead-mute
+sudo git pull
+sudo systemctl restart dead-mute-bot
+```
+
+### Альтернатива: Docker + Caddy
+
+Если Docker уже есть и хочется «одной командой» (Caddy сам получит HTTPS, нужны свободные 80/443):
+
+```bash
+cd deploy
+cp .env.example .env
+nano .env          # DISCORD_TOKEN, GUILD_ID, AUTH_TOKEN, DOMAIN
+docker compose up -d --build
+docker compose logs -f bot
+```
 
 ## Шаг 3. Аддон каждому игроку
 
@@ -105,16 +146,17 @@ gmod-dead-mute/
 
 ## Проверка без игры
 
-Поставь в `deploy/.env` `DRY_RUN=1` и выполни `docker compose up -d` (бот перезапустится и будет
-только писать в лог). Затем с ПК:
+Поставь в `deploy/.env` `DRY_RUN=1` и перезапусти бота:
+`sudo systemctl restart dead-mute-bot` (или `docker compose up -d` для Docker).
+Бот будет только писать в лог. Затем с ПК:
 
 ```powershell
 .\scripts\test_event.ps1 -Url https://bot.example.com/event -Token "ТВОЙ_AUTH_TOKEN" -DiscordId "ТВОЙ_ID" -State dead
 .\scripts\test_event.ps1 -Url https://bot.example.com/event -Token "ТВОЙ_AUTH_TOKEN" -DiscordId "ТВОЙ_ID" -State alive
 ```
 
-В `docker compose logs -f bot` увидишь `[dry-run] would mute ...`. После проверки верни `DRY_RUN=0`
-и снова `docker compose up -d`.
+В логе (`journalctl -u dead-mute-bot -f` или `docker compose logs -f bot`) увидишь
+`[dry-run] would mute ...`. После проверки верни `DRY_RUN=0` и снова перезапусти бота.
 
 ## Переменные `.env`
 
@@ -126,7 +168,9 @@ gmod-dead-mute/
 | `DOMAIN` | да (для Caddy) | Поддомен, указывающий на VPS |
 | `STALE_SECONDS` | нет (30) | Через сколько секунд без heartbeat снять мут |
 | `DRY_RUN` | нет (0) | `1` — только логировать, не мутить |
-| `STATE_FILE` | нет | Файл состояния; в Docker `/data/state.json` |
+| `HOST` | нет (127.0.0.1) | Адрес, на котором слушает бот; в Docker задан `0.0.0.0` |
+| `PORT` | нет (8080) | Порт HTTP-приёмника (наружу не публикуется, только через nginx) |
+| `STATE_FILE` | нет | Файл состояния; systemd использует `/opt/gmod-dead-mute/data/state.json` |
 
 ## Ограничения и заметки
 
@@ -139,7 +183,7 @@ gmod-dead-mute/
   На listen-сервере друга (кто-то создал карту, остальные подключились) обычно работает.
 - `AUTH_TOKEN` лежит в аддоне у каждого игрока — не публикуй его.
 
-## Локальный запуск бота без Docker (опционально)
+## Локальный запуск бота без VPS (опционально)
 
 ```powershell
 cd bot

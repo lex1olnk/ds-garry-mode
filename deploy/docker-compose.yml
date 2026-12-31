@@ -5,6 +5,7 @@ services:
     env_file: .env
     environment:
       STATE_FILE: /data/state.json
+      HOST: 0.0.0.0
       PORT: "8080"
     volumes:
       - bot-state:/data

@@ -43,7 +43,7 @@ def _require(name: str) -> str:
 DISCORD_TOKEN = _require("DISCORD_TOKEN")
 GUILD_ID = int(_require("GUILD_ID"))
 AUTH_TOKEN = _require("AUTH_TOKEN")
-HOST = os.getenv("HOST", "0.0.0.0")
+HOST = os.getenv("HOST", "127.0.0.1")
 PORT = int(os.getenv("PORT", "8080"))
 STALE_SECONDS = float(os.getenv("STALE_SECONDS", "30"))
 STATE_FILE = Path(os.getenv("STATE_FILE", "data/state.json"))
