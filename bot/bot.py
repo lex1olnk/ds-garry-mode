@@ -397,6 +397,13 @@ async def handle_event(
         raw = await request.text()
         if len(raw) > MAX_BODY:
             raise ValueError("body too large")
+        # GMod http.Post sends x-www-form-urlencoded (parameters table), so the JSON
+        # travels in the "payload" field. Plain JSON bodies are accepted too (curl, tests).
+        if not raw.lstrip().startswith("{"):
+            form = urllib.parse.parse_qs(raw, keep_blank_values=True)
+            raw = (form.get("payload") or [""])[0]
+            if not raw:
+                raise ValueError("empty payload: GMod addon must post { payload = json }")
         data = json.loads(raw)
         if not isinstance(data, dict):
             raise ValueError("JSON object expected")

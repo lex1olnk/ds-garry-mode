@@ -60,16 +60,20 @@ local function sendState()
         end
     end
 
-    local body = util.TableToJSON({
+    local payload = util.TableToJSON({
         token = CONFIG.AUTH_TOKEN,
         dead = deadList,
         players = players,
     })
 
-    http.Post(CONFIG.BOT_URL, body, function(result)
-        if not result then
-            print("[dead_mute] Бот недоступен: " .. CONFIG.BOT_URL)
+    -- В GMod http.Post вторым аргументом идёт таблица POST-параметров (form-urlencoded),
+    -- а не строка, поэтому JSON кладём в поле payload.
+    http.Post(CONFIG.BOT_URL, { payload = payload }, function(response, size, headers, code)
+        if code and code >= 400 then
+            print(string.format("[dead_mute] Бот ответил %s: %s", tostring(code), tostring(response)))
         end
+    end, function(err)
+        print("[dead_mute] Бот недоступен: " .. tostring(err))
     end)
 end
 
