@@ -10,10 +10,12 @@ $dead = @()
 if ($State -eq "dead") {
     $dead += @{ steamid = $SteamId; name = "TestPlayer" }
 }
+$players = @(@{ steamid = $SteamId; name = "TestPlayer" })
 
 $body = @{
-    token = $Token
-    dead  = $dead
+    token   = $Token
+    dead    = $dead
+    players = $players
 } | ConvertTo-Json -Depth 5 -Compress
 
 Invoke-RestMethod -Method Post -Uri $Url -ContentType "application/json" -Body $body

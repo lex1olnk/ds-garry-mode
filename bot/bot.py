@@ -154,6 +154,7 @@ class Coordinator:
         self.links = links
         self.muted: set[int] = set()  # Discord IDs the bot has server-muted
         self.dead: dict[str, str] = {}  # SteamID64 -> nickname (from the latest snapshot)
+        self.online: dict[str, str] = {}  # SteamID64 -> nickname of everyone on the game server
         self.last_seen = 0.0  # monotonic time of the latest snapshot; 0 = none yet
         self._retry_at: dict[int, float] = {}
         self._lock = asyncio.Lock()
@@ -297,12 +298,15 @@ class Coordinator:
 
     # --- event handling ----------------------------------------------------------------------
 
-    async def handle_snapshot(self, dead: dict[str, str]) -> None:
+    async def handle_snapshot(
+        self, dead: dict[str, str], online: dict[str, str] | None = None
+    ) -> None:
         async with self._lock:
             now = time.monotonic()
             first = self.last_seen == 0.0
             old = self.dead
             self.dead = dict(dead)
+            self.online = dict(online) if online is not None else {}
             self.last_seen = now
 
             lines: list[str] = []
@@ -334,9 +338,10 @@ class Coordinator:
     async def cleanup_once(self) -> None:
         async with self._lock:
             now = time.monotonic()
-            if self.dead and not self._is_fresh(now):
+            if (self.dead or self.online) and not self._is_fresh(now):
                 log.info("No snapshot for %.0f s: server considered offline, releasing mutes", STALE_SECONDS)
                 self.dead = {}
+                self.online = {}
             await self._sync_mutes(self._target_ids(now))
 
     async def cleanup_loop(self) -> None:
@@ -367,6 +372,24 @@ class Coordinator:
 # --- HTTP: addon events ----------------------------------------------------------------------
 
 
+def _parse_people(raw: object, label: str) -> dict[str, str]:
+    """Validates a list of {steamid, name} entries into SteamID64 -> nickname."""
+    if isinstance(raw, dict) and not raw:
+        raw = []  # Lua may encode an empty table as {} instead of []
+    if not isinstance(raw, list) or len(raw) > MAX_DEAD:
+        raise ValueError(f"'{label}' must be a list")
+    people: dict[str, str] = {}
+    for item in raw:
+        if not isinstance(item, dict):
+            raise ValueError(f"each {label} entry must be an object")
+        sid = str(item.get("steamid", "")).strip()
+        if not STEAMID64_RE.match(sid):
+            raise ValueError(f"bad steamid: {sid!r}")
+        name = str(item.get("name") or sid).strip()[:64] or sid
+        people[sid] = name
+    return people
+
+
 async def handle_event(
     request: web.Request, client: discord.Client, coordinator: Coordinator
 ) -> web.Response:
@@ -380,27 +403,17 @@ async def handle_event(
         token = str(data.get("token", ""))
         if not hmac.compare_digest(token.encode(), AUTH_TOKEN.encode()):
             return web.json_response({"ok": False, "error": "bad token"}, status=403)
-        items = data.get("dead")
-        if isinstance(items, dict) and not items:
-            items = []  # Lua may encode an empty table as {} instead of []
-        if not isinstance(items, list) or len(items) > MAX_DEAD:
-            raise ValueError("'dead' must be a list")
-        dead: dict[str, str] = {}
-        for item in items:
-            if not isinstance(item, dict):
-                raise ValueError("each dead entry must be an object")
-            sid = str(item.get("steamid", "")).strip()
-            if not STEAMID64_RE.match(sid):
-                raise ValueError(f"bad steamid: {sid!r}")
-            name = str(item.get("name") or sid).strip()[:64] or sid
-            dead[sid] = name
+        dead = _parse_people(data.get("dead"), "dead")
+        online = None
+        if data.get("players") is not None:
+            online = _parse_people(data.get("players"), "players")
     except (ValueError, KeyError, TypeError) as exc:
         return web.json_response({"ok": False, "error": f"bad request: {exc}"}, status=400)
 
     if not client.is_ready():
         return web.json_response({"ok": False, "error": "bot not ready"}, status=503)
 
-    await coordinator.handle_snapshot(dead)
+    await coordinator.handle_snapshot(dead, online)
     return web.json_response({"ok": True})
 
 
@@ -441,15 +454,101 @@ def _redirect(**params: str) -> web.HTTPSeeOther:
     return web.HTTPSeeOther("/admin?" + urllib.parse.urlencode(params))
 
 
-def render_admin(links: LinkStore, guild: discord.Guild | None, ok: str = "", error: str = "") -> str:
+def render_admin(
+    links: LinkStore,
+    guild: discord.Guild | None,
+    coordinator: Coordinator,
+    ok: str = "",
+    error: str = "",
+) -> str:
+    fresh = coordinator._is_fresh()
+    dead = coordinator.dead if fresh else {}
+    online = coordinator.online if fresh else {}
+    uid_to_sid = {uid: sid for sid, uid in links.links.items()}
+
+    def member_name(uid: int) -> str:
+        member = guild.get_member(uid) if guild is not None else None
+        return html.escape(str(member)) if member is not None else "—"
+
+    # --- Discord voice participants (live from voice states)
+    voice: list[tuple[str, str, int, str | None]] = []
+    if guild is not None:
+        for channel in getattr(guild, "voice_channels", []):
+            for member in getattr(channel, "members", []):
+                if getattr(member, "bot", False):
+                    continue
+                uid = int(member.id)
+                voice.append((str(channel), str(member), uid, uid_to_sid.get(uid)))
+    voice.sort(key=lambda item: (item[0].lower(), item[1].lower()))
+
+    voice_rows = []
+    for channel, mname, uid, sid in voice:
+        if sid:
+            link_cell = f"<code>{html.escape(sid)}</code>"
+            sid_attr = html.escape(sid)
+        else:
+            link_cell = '<span class="dim">не привязан</span>'
+            sid_attr = ""
+        voice_rows.append(
+            "<tr>"
+            f"<td>{html.escape(channel)}</td>"
+            f"<td>{html.escape(mname)}</td>"
+            f"<td><code>{uid}</code></td>"
+            f"<td>{link_cell}</td>"
+            f'<td><button type="button" class="pick" data-sid="{sid_attr}" data-uid="{uid}">В форму</button></td>'
+            "</tr>"
+        )
+    if not voice_rows:
+        text = "Бот не подключён к Discord" if guild is None else "В голосовом канале никого"
+        voice_rows.append(f'<tr><td colspan="5">{text}</td></tr>')
+    datalist = "".join(
+        f'<option value="{uid}">{html.escape(mname)} — {html.escape(channel)}</option>'
+        for channel, mname, uid, _sid in voice
+    )
+
+    # --- players currently on the game server (from the addon snapshot)
+    online_rows = []
+    sids = sorted(
+        set(online) | set(dead),
+        key=lambda s: (online.get(s) or dead.get(s) or s).lower(),
+    )
+    for sid in sids:
+        name = online.get(sid) or dead.get(sid) or sid
+        uid = links.links.get(sid)
+        if sid in dead:
+            status = '<span class="dead">☠️ мёртв</span>'
+        else:
+            status = '<span class="alive">жив</span>'
+        if uid is not None:
+            discord_cell = f"{member_name(uid)}<br><code>{uid}</code>"
+            if uid in coordinator.muted:
+                discord_cell += ' <span class="muted">мут</span>'
+        else:
+            discord_cell = '<span class="dim">не привязан</span>'
+        online_rows.append(
+            "<tr>"
+            f"<td>{html.escape(name)}</td>"
+            f"<td><code>{html.escape(sid)}</code></td>"
+            f"<td>{status}</td>"
+            f"<td>{discord_cell}</td>"
+            f'<td><button type="button" class="pick" data-sid="{html.escape(sid)}" '
+            f'data-uid="{uid if uid is not None else ""}">В форму</button></td>'
+            "</tr>"
+        )
+    if not fresh:
+        online_rows.append(
+            f'<tr><td colspan="5">Сервер игры не на связи (нет событий дольше {STALE_SECONDS:g} с)</td></tr>'
+        )
+    elif not online_rows:
+        online_rows.append('<tr><td colspan="5">На сервере никого</td></tr>')
+
+    # --- saved links
     rows = []
     for sid, uid in sorted(links.links.items()):
-        member = guild.get_member(uid) if guild is not None else None
-        who = html.escape(str(member)) if member is not None else "—"
         rows.append(
             "<tr>"
             f"<td><code>{html.escape(sid)}</code></td>"
-            f"<td>{who}<br><code>{uid}</code></td>"
+            f"<td>{member_name(uid)}<br><code>{uid}</code></td>"
             '<td><form method="post" action="/admin/links/delete">'
             f'<input type="hidden" name="steamid" value="{html.escape(sid)}">'
             '<button class="del" type="submit">Удалить</button></form></td>'
@@ -471,7 +570,7 @@ def render_admin(links: LinkStore, guild: discord.Guild | None, ok: str = "", er
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Dead Mute — привязки</title>
 <style>
-body{{font-family:system-ui,Segoe UI,Arial,sans-serif;background:#1e1f22;color:#e6e6e6;max-width:860px;margin:32px auto;padding:0 16px}}
+body{{font-family:system-ui,Segoe UI,Arial,sans-serif;background:#1e1f22;color:#e6e6e6;max-width:900px;margin:32px auto;padding:0 16px}}
 h1{{font-size:22px}} h2{{font-size:17px;margin-top:28px}}
 table{{width:100%;border-collapse:collapse;margin-top:8px}}
 th,td{{padding:8px;border-bottom:1px solid #3a3c42;text-align:left;vertical-align:middle}}
@@ -480,28 +579,57 @@ input{{background:#2b2d31;border:1px solid #4a4d55;color:#e6e6e6;padding:8px;bor
 label{{display:block;margin:10px 0 4px;font-size:14px;color:#b5bac1}}
 button{{background:#5865f2;border:0;color:#fff;padding:9px 14px;border-radius:6px;cursor:pointer}}
 button.del{{background:#da373c;padding:4px 10px}}
+button.pick{{background:#3b3d44;padding:4px 10px;font-size:13px}}
 .ok{{background:#1f3d2b;border:1px solid #2d7a4f;padding:8px 12px;border-radius:6px;margin:12px 0}}
 .err{{background:#43222a;border:1px solid #a13c4e;padding:8px 12px;border-radius:6px;margin:12px 0}}
 form.add{{display:grid;grid-template-columns:1fr 1fr auto;gap:10px;align-items:end}}
 .note{{color:#b5bac1;font-size:13px}}
+.dim{{color:#8b8f98}} .alive{{color:#57f287}} .dead{{color:#ed4245}} .muted{{color:#faa61a}}
 </style>
 </head>
 <body>
 <h1>Dead Mute — привязки SteamID → Discord</h1>
 {notices}
+<h2>Игроки на сервере</h2>
+<table>
+<thead><tr><th>Ник</th><th>SteamID64</th><th>Статус</th><th>Discord</th><th></th></tr></thead>
+<tbody>{''.join(online_rows)}</tbody>
+</table>
+<h2>В голосовом канале Discord</h2>
+<table>
+<thead><tr><th>Канал</th><th>Участник</th><th>Discord ID</th><th>SteamID64</th><th></th></tr></thead>
+<tbody>{''.join(voice_rows)}</tbody>
+</table>
 <h2>Добавить привязку</h2>
 <form class="add" method="post" action="/admin/links">
   <div><label>SteamID64 (или STEAM_0:X:Y)</label><input name="steamid" required placeholder="76561198..."></div>
-  <div><label>Discord ID или &lt;@упоминание&gt;</label><input name="discord_id" required placeholder="123456789012345678"></div>
+  <div><label>Discord ID, &lt;@упоминание&gt; или выбор из голоса</label><input name="discord_id" list="voice-members" required placeholder="123456789012345678"></div>
   <div><button type="submit">Привязать</button></div>
 </form>
-<p class="note">SteamID64 игрока печатается в консоли GMod-сервера при смерти:
-<code>[dead_mute] Nick died (SteamID64 7656...)</code></p>
+<datalist id="voice-members">{datalist}</datalist>
+<p class="note">Кнопка «В форму» подставляет SteamID и Discord ID в форму выше. Страница сама обновляется раз в 10 секунд.</p>
 <h2>Текущие привязки</h2>
 <table>
 <thead><tr><th>SteamID64</th><th>Discord</th><th></th></tr></thead>
 <tbody>{''.join(rows)}</tbody>
 </table>
+<script>
+(function () {{
+  var form = document.querySelector("form.add");
+  document.addEventListener("click", function (e) {{
+    var btn = e.target.closest ? e.target.closest(".pick") : null;
+    if (!btn || !form) return;
+    form.querySelector('input[name="steamid"]').value = btn.dataset.sid || "";
+    form.querySelector('input[name="discord_id"]').value = btn.dataset.uid || "";
+    form.querySelector('input[name="steamid"]').focus();
+    window.scrollTo({{ top: 0, behavior: "smooth" }});
+  }});
+  setInterval(function () {{
+    var a = document.activeElement;
+    if (!a || (a.tagName !== "INPUT" && a.tagName !== "TEXTAREA")) location.reload();
+  }}, 10000);
+}})();
+</script>
 </body>
 </html>"""
 
@@ -514,6 +642,7 @@ def create_app(client: discord.Client, coordinator: Coordinator, links: LinkStor
                 "ready": client.is_ready(),
                 "muted": len(coordinator.muted),
                 "dead": len(coordinator.dead),
+                "online": len(coordinator.online),
                 "links": len(links.links),
             }
         )
@@ -528,6 +657,7 @@ def create_app(client: discord.Client, coordinator: Coordinator, links: LinkStor
         page = render_admin(
             links,
             client.get_guild(GUILD_ID),
+            coordinator,
             ok=request.query.get("ok", ""),
             error=request.query.get("error", ""),
         )

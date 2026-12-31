@@ -6,9 +6,11 @@
 
     Итоговый путь: garrysmod/addons/dead_mute/lua/autorun/server/dead_mute.lua
 
-    Аддон отправляет боту список текущих мёртвых игроков (SteamID64 + ник):
-      - сразу при смерти / возрождении / выходе игрока;
-      - и каждые HEARTBEAT секунд, чтобы бот снял мут, если сервер закрылся или упал.
+    Аддон отправляет боту снимок сервера:
+      dead    — текущие мёртвые игроки (SteamID64 + ник);
+      players — все игроки на сервере (для списка в админке).
+    Снимок уходит при смерти / возрождении / входе / выходе игрока и каждые HEARTBEAT секунд,
+    чтобы бот снял мут, если сервер закрылся или упал.
 ]]
 
 if not SERVER then return end
@@ -20,7 +22,7 @@ local CONFIG = {
     -- Тот же секрет, что AUTH_TOKEN в deploy/.env
     AUTH_TOKEN = "change-me",
 
-    -- Как часто отправлять полный список мёртвых, пока сервер запущен (секунды).
+    -- Как часто отправлять полный снимок, пока сервер запущен (секунды).
     HEARTBEAT = 10,
 }
 
@@ -38,15 +40,30 @@ end
 
 local dead = {} -- SteamID64 -> ник
 
+local function validSid(sid)
+    return type(sid) == "string" and #sid == 17 and sid:match("^%d+$") ~= nil
+end
+
 local function sendState()
-    local list = {}
+    local deadList = {}
     for sid, name in pairs(dead) do
-        list[#list + 1] = { steamid = sid, name = name }
+        deadList[#deadList + 1] = { steamid = sid, name = name }
+    end
+
+    local players = {}
+    for _, ply in ipairs(player.GetAll()) do
+        if IsValid(ply) and not ply:IsBot() then
+            local sid = ply:SteamID64()
+            if validSid(sid) then
+                players[#players + 1] = { steamid = sid, name = ply:Nick() }
+            end
+        end
     end
 
     local body = util.TableToJSON({
         token = CONFIG.AUTH_TOKEN,
-        dead = list,
+        dead = deadList,
+        players = players,
     })
 
     http.Post(CONFIG.BOT_URL, body, function(result)
@@ -57,29 +74,39 @@ local function sendState()
 end
 
 hook.Add("PostPlayerDeath", "DeadMute", function(ply)
-    if not IsValid(ply) then return end
+    if not IsValid(ply) or ply:IsBot() then return end
     local sid = ply:SteamID64()
+    if not validSid(sid) then return end
     dead[sid] = ply:Nick()
     print(string.format("[dead_mute] %s died (SteamID64 %s)", ply:Nick(), sid))
     sendState()
 end)
 
 hook.Add("PlayerSpawn", "DeadMute", function(ply)
-    if not IsValid(ply) then return end
+    if not IsValid(ply) or ply:IsBot() then return end
     local sid = ply:SteamID64()
-    if dead[sid] ~= nil then
+    if validSid(sid) and dead[sid] ~= nil then
         dead[sid] = nil
         sendState()
     end
 end)
 
+hook.Add("PlayerInitialSpawn", "DeadMute", function(ply)
+    -- новый игрок зашёл на сервер: обновим список в админке
+    timer.Simple(1, function()
+        if IsValid(ply) then
+            sendState()
+        end
+    end)
+end)
+
 hook.Add("PlayerDisconnected", "DeadMute", function(ply)
-    if not IsValid(ply) then return end
+    if not IsValid(ply) or ply:IsBot() then return end
     local sid = ply:SteamID64()
-    if dead[sid] ~= nil then
+    if validSid(sid) then
         dead[sid] = nil
-        sendState()
     end
+    sendState()
 end)
 
 timer.Create("DeadMute_Heartbeat", CONFIG.HEARTBEAT, 0, sendState)

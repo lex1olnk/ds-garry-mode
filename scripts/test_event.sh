@@ -13,7 +13,8 @@ if [ "$STATE" = "alive" ]; then
 else
   DEAD="[{\"steamid\":\"${STEAMID}\",\"name\":\"TestPlayer\"}]"
 fi
+PLAYERS="[{\"steamid\":\"${STEAMID}\",\"name\":\"TestPlayer\"}]"
 
-printf '{"token":"%s","dead":%s}\n' "$TOKEN" "$DEAD" \
+printf '{"token":"%s","dead":%s,"players":%s}\n' "$TOKEN" "$DEAD" "$PLAYERS" \
   | curl -sS -X POST "$URL" -H "Content-Type: application/json" --data-binary @-
 echo
