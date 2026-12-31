@@ -1,0 +1,40 @@
+services:
+  bot:
+    build: ../bot
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      STATE_FILE: /data/state.json
+      PORT: "8080"
+    volumes:
+      - bot-state:/data
+    ports:
+      # Only for an existing reverse proxy on the host (e.g. nginx). Not reachable from the internet.
+      - "127.0.0.1:8080:8080"
+    networks:
+      - dead-mute
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      - bot
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      DOMAIN: ${DOMAIN}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    networks:
+      - dead-mute
+
+networks:
+  dead-mute:
+
+volumes:
+  bot-state:
+  caddy-data:
+  caddy-config:
