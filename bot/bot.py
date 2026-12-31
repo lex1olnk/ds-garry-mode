@@ -1,21 +1,29 @@
-"""Discord bot that server-mutes a player in voice chat while they are dead in Garry's Mod.
+"""Dead Mute Discord bot.
 
-The GMod client addon sends JSON to POST /event:
+Endpoints:
+    POST /event   - snapshot of dead players from the GMod server addon (host-side).
+                    {"token": "...", "dead": [{"steamid": "7656...", "name": "Nick"}]}
+                    The addon resends it as a heartbeat every ~10 seconds.
+    GET  /health  - status JSON.
+    GET  /admin   - web page (HTTP Basic Auth) for linking SteamID64 -> Discord user.
 
-    {"token": "<AUTH_TOKEN>", "discord_id": "123456789012345678", "alive": false}
-
-The addon sends the event on every alive/dead change and as a heartbeat every ~10 seconds.
-If heartbeats stop (game closed, crash, disconnect), the mute is released after STALE_SECONDS.
+Mute logic: a linked player who is in a voice channel gets server-muted while present in `dead`.
+Anything else (respawn, heartbeat lost, bot restart, link removed) releases the mute.
 """
 
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import hmac
+import html
 import json
 import logging
 import os
+import re
 import time
+import urllib.parse
 from pathlib import Path
 
 import discord
@@ -30,7 +38,13 @@ logging.basicConfig(
 )
 log = logging.getLogger("dead-mute")
 
-MAX_BODY = 4096
+MAX_BODY = 16384
+MAX_DEAD = 128
+STEAM64_BASE = 76561197960265728
+STEAMID64_RE = re.compile(r"^\d{17}$")
+STEAM2_RE = re.compile(r"^STEAM_[0-5]:([01]):(\d+)$", re.IGNORECASE)
+DISCORD_MENTION_RE = re.compile(r"^<@!?(\d{15,25})>$")
+DISCORD_ID_RE = re.compile(r"^\d{15,25}$")
 
 
 def _require(name: str) -> str:
@@ -40,28 +54,111 @@ def _require(name: str) -> str:
     return value
 
 
+def _optional_int(name: str) -> int | None:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        raise SystemExit(f"Environment variable {name} must be a number") from None
+
+
 DISCORD_TOKEN = _require("DISCORD_TOKEN")
 GUILD_ID = int(_require("GUILD_ID"))
 AUTH_TOKEN = _require("AUTH_TOKEN")
+CHANNEL_ID = _optional_int("CHANNEL_ID")
+ADMIN_USER = os.getenv("ADMIN_USER", "admin").strip() or "admin"
+ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "").strip()
+if ADMIN_PASSWORD == "change-me-admin-password":
+    ADMIN_PASSWORD = ""  # placeholder from .env.example: admin panel stays disabled
 HOST = os.getenv("HOST", "127.0.0.1")
 PORT = int(os.getenv("PORT", "8080"))
 STALE_SECONDS = float(os.getenv("STALE_SECONDS", "30"))
 STATE_FILE = Path(os.getenv("STATE_FILE", "data/state.json"))
+LINKS_FILE = Path(os.getenv("LINKS_FILE", "data/links.json"))
 DRY_RUN = os.getenv("DRY_RUN", "0").strip().lower() in {"1", "true", "yes", "on"}
 
 
-class Coordinator:
-    """Keeps track of deaths and of the mutes the bot has applied."""
+# --- input parsing ---------------------------------------------------------------------------
 
-    def __init__(self, client: discord.Client, guild_id: int) -> None:
+
+def parse_steamid(value: str) -> str | None:
+    """Accepts SteamID64 or STEAM_0:X:Y; returns SteamID64 or None."""
+    text = str(value).strip()
+    if STEAMID64_RE.match(text):
+        return text
+    match = STEAM2_RE.match(text)
+    if match:
+        return str(STEAM64_BASE + int(match.group(2)) * 2 + int(match.group(1)))
+    return None
+
+
+def parse_discord_id(value: str) -> int | None:
+    """Accepts a raw Discord ID or a mention like <@123...>."""
+    text = str(value).strip()
+    match = DISCORD_MENTION_RE.match(text)
+    if match:
+        text = match.group(1)
+    if DISCORD_ID_RE.match(text):
+        return int(text)
+    return None
+
+
+def _write_json(path: Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(path)
+
+
+class LinkStore:
+    """SteamID64 -> Discord user ID mapping, stored in a JSON file."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.links: dict[str, int] = {}
+        self.load()
+
+    def load(self) -> None:
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+            self.links = {str(k): int(v) for k, v in data.get("links", {}).items()}
+        except FileNotFoundError:
+            self.links = {}
+        except Exception:
+            log.exception("Could not read %s, starting with empty links", self.path)
+            self.links = {}
+
+    def save(self) -> None:
+        try:
+            _write_json(self.path, {"links": {k: str(v) for k, v in self.links.items()}})
+        except Exception:
+            log.exception("Could not save links to %s", self.path)
+
+    def set(self, steamid: str, discord_id: int) -> None:
+        self.links[steamid] = discord_id
+        self.save()
+
+    def remove(self, steamid: str) -> None:
+        self.links.pop(steamid, None)
+        self.save()
+
+
+class Coordinator:
+    """Applies snapshots from the GMod server to Discord voice mutes."""
+
+    def __init__(self, client: discord.Client, guild_id: int, links: LinkStore) -> None:
         self.client = client
         self.guild_id = guild_id
-        self.muted: set[int] = set()
-        # discord_id -> {"alive": bool, "last_seen": monotonic seconds}
-        self.tracked: dict[int, dict] = {}
+        self.links = links
+        self.muted: set[int] = set()  # Discord IDs the bot has server-muted
+        self.dead: dict[str, str] = {}  # SteamID64 -> nickname (from the latest snapshot)
+        self.last_seen = 0.0  # monotonic time of the latest snapshot; 0 = none yet
         self._retry_at: dict[int, float] = {}
         self._lock = asyncio.Lock()
         self._reconciled = False
+        self._warned_channel = False
 
     # --- persistence -------------------------------------------------------------------------
 
@@ -77,10 +174,7 @@ class Coordinator:
 
     def _save(self) -> None:
         try:
-            STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-            tmp = STATE_FILE.with_suffix(STATE_FILE.suffix + ".tmp")
-            tmp.write_text(json.dumps({"muted": sorted(self.muted)}, indent=2), encoding="utf-8")
-            tmp.replace(STATE_FILE)
+            _write_json(STATE_FILE, {"muted": sorted(self.muted)})
         except Exception:
             log.exception("Could not save state to %s", STATE_FILE)
 
@@ -111,7 +205,7 @@ class Coordinator:
             log.info("Skip mute for %s: not a member of guild %s", uid, self.guild_id)
             return
         if member.voice is None or member.voice.channel is None:
-            return  # not in a voice channel right now; a heartbeat/voice event will retry
+            return  # not in voice right now; a voice event or the next heartbeat will retry
 
         if DRY_RUN:
             log.info("[dry-run] would mute %s (%s)", member, member.id)
@@ -133,7 +227,7 @@ class Coordinator:
         self._save()
         log.info("Muted %s (%s): dead in GMod", member, member.id)
 
-    async def _unmute(self, uid: int) -> None:
+    async def _unmute(self, uid: int, reason: str = "Garry's Mod: player respawned") -> None:
         if uid not in self.muted:
             return
         now = time.monotonic()
@@ -146,7 +240,7 @@ class Coordinator:
                 log.info("[dry-run] would unmute %s (%s)", member, member.id)
             else:
                 try:
-                    await member.edit(mute=False, reason="Garry's Mod: player respawned")
+                    await member.edit(mute=False, reason=reason)
                 except discord.NotFound:
                     member = None
                 except discord.Forbidden:
@@ -169,47 +263,81 @@ class Coordinator:
         self._save()
         log.info("Unmuted %s", uid)
 
+    # --- state -------------------------------------------------------------------------------
+
+    def _is_fresh(self, now: float | None = None) -> bool:
+        now = time.monotonic() if now is None else now
+        return self.last_seen > 0 and (now - self.last_seen) <= STALE_SECONDS
+
+    def _target_ids(self, now: float | None = None) -> set[int]:
+        """Discord IDs that must be muted right now: linked and dead, with a fresh snapshot."""
+        if not self._is_fresh(now):
+            return set()
+        return {self.links.links[sid] for sid in self.dead if sid in self.links.links}
+
+    async def _sync_mutes(self, target: set[int]) -> None:
+        for uid in target - self.muted:
+            await self._mute(uid)
+        for uid in list(self.muted - target):
+            await self._unmute(uid)
+
+    async def _announce(self, lines: list[str]) -> None:
+        if not lines or CHANNEL_ID is None:
+            return
+        channel = self.client.get_channel(CHANNEL_ID)
+        if channel is None:
+            if not self._warned_channel:
+                self._warned_channel = True
+                log.warning("Announce channel %s not found (check CHANNEL_ID and bot access)", CHANNEL_ID)
+            return
+        try:
+            await channel.send("\n".join(lines), allowed_mentions=discord.AllowedMentions.none())
+        except discord.HTTPException as exc:
+            log.warning("Could not post to channel %s: %s", CHANNEL_ID, exc)
+
     # --- event handling ----------------------------------------------------------------------
 
-    async def handle_event(self, uid: int, alive: bool) -> None:
+    async def handle_snapshot(self, dead: dict[str, str]) -> None:
         async with self._lock:
-            self.tracked[uid] = {"alive": alive, "last_seen": time.monotonic()}
-            if alive:
-                await self._unmute(uid)
-            else:
-                await self._mute(uid)
+            now = time.monotonic()
+            first = self.last_seen == 0.0
+            old = self.dead
+            self.dead = dict(dead)
+            self.last_seen = now
+
+            lines: list[str] = []
+            if not first:
+                for sid, name in dead.items():
+                    if sid not in old:
+                        lines.append(f"☠️ **{discord.utils.escape_markdown(name)}** умер")
+                for sid, name in old.items():
+                    if sid not in dead:
+                        lines.append(f"✅ **{discord.utils.escape_markdown(name)}** возродился")
+
+            await self._sync_mutes(self._target_ids(now))
+            if lines:
+                await self._announce(lines)
 
     async def handle_voice_state(self, member: discord.Member, after: discord.VoiceState) -> None:
         if member.bot or after.channel is None:
             return
         async with self._lock:
-            st = self.tracked.get(member.id)
-            fresh_dead = (
-                st is not None
-                and not st["alive"]
-                and time.monotonic() - st["last_seen"] <= STALE_SECONDS
-            )
-            if member.id in self.muted:
-                # Re-joined voice after respawn or after a failed/offline unmute.
-                if not fresh_dead:
-                    await self._unmute(member.id)
-            elif fresh_dead:
-                # Joined voice while already dead.
-                await self._mute(member.id)
+            if member.id in self._target_ids():
+                await self._mute(member.id)  # joined voice while dead
+            elif member.id in self.muted:
+                await self._unmute(member.id)  # re-joined voice after respawn / failed offline unmute
+
+    async def links_changed(self) -> None:
+        async with self._lock:
+            await self._sync_mutes(self._target_ids())
 
     async def cleanup_once(self) -> None:
         async with self._lock:
             now = time.monotonic()
-            for uid in list(self.muted):
-                st = self.tracked.get(uid)
-                if st is None or st["alive"] or now - st["last_seen"] > STALE_SECONDS:
-                    await self._unmute(uid)
-            for uid in [
-                u
-                for u, st in self.tracked.items()
-                if now - st["last_seen"] > 600 and u not in self.muted
-            ]:
-                del self.tracked[uid]
+            if self.dead and not self._is_fresh(now):
+                log.info("No snapshot for %.0f s: server considered offline, releasing mutes", STALE_SECONDS)
+                self.dead = {}
+            await self._sync_mutes(self._target_ids(now))
 
     async def cleanup_loop(self) -> None:
         while True:
@@ -231,11 +359,12 @@ class Coordinator:
             self.muted |= loaded
             if loaded:
                 log.info("Found %d mute(s) from a previous run, releasing them", len(loaded))
-            now = time.monotonic()
-            for uid in loaded:
-                self.tracked.setdefault(uid, {"alive": True, "last_seen": now})
-                await self._unmute(uid)
+            for uid in list(loaded):
+                await self._unmute(uid, reason="Dead Mute: bot restarted")
             self._save()
+
+
+# --- HTTP: addon events ----------------------------------------------------------------------
 
 
 async def handle_event(
@@ -251,18 +380,215 @@ async def handle_event(
         token = str(data.get("token", ""))
         if not hmac.compare_digest(token.encode(), AUTH_TOKEN.encode()):
             return web.json_response({"ok": False, "error": "bad token"}, status=403)
-        uid = int(str(data["discord_id"]).strip())
-        alive = data["alive"]
-        if not isinstance(alive, bool):
-            raise ValueError("'alive' must be a boolean")
+        items = data.get("dead")
+        if isinstance(items, dict) and not items:
+            items = []  # Lua may encode an empty table as {} instead of []
+        if not isinstance(items, list) or len(items) > MAX_DEAD:
+            raise ValueError("'dead' must be a list")
+        dead: dict[str, str] = {}
+        for item in items:
+            if not isinstance(item, dict):
+                raise ValueError("each dead entry must be an object")
+            sid = str(item.get("steamid", "")).strip()
+            if not STEAMID64_RE.match(sid):
+                raise ValueError(f"bad steamid: {sid!r}")
+            name = str(item.get("name") or sid).strip()[:64] or sid
+            dead[sid] = name
     except (ValueError, KeyError, TypeError) as exc:
         return web.json_response({"ok": False, "error": f"bad request: {exc}"}, status=400)
 
     if not client.is_ready():
         return web.json_response({"ok": False, "error": "bot not ready"}, status=503)
 
-    await coordinator.handle_event(uid, alive)
+    await coordinator.handle_snapshot(dead)
     return web.json_response({"ok": True})
+
+
+# --- HTTP: admin panel -----------------------------------------------------------------------
+
+
+def _check_admin(request: web.Request) -> web.Response | None:
+    if not ADMIN_PASSWORD:
+        return web.Response(
+            status=503,
+            text="Админка выключена: задай ADMIN_PASSWORD в deploy/.env и перезапусти бота.",
+        )
+    header = request.headers.get("Authorization", "")
+    user = password = ""
+    if header.startswith("Basic "):
+        try:
+            decoded = base64.b64decode(header[6:]).decode("utf-8")
+            user, _, password = decoded.partition(":")
+        except (ValueError, UnicodeDecodeError, binascii.Error):
+            user = password = ""
+    if hmac.compare_digest(user, ADMIN_USER) and hmac.compare_digest(password, ADMIN_PASSWORD):
+        return None
+    return web.Response(
+        status=401,
+        text="Нужен логин и пароль администратора",
+        headers={"WWW-Authenticate": 'Basic realm="Dead Mute admin", charset="UTF-8"'},
+    )
+
+
+def _same_origin(request: web.Request) -> bool:
+    origin = request.headers.get("Origin")
+    if not origin:
+        return True
+    return urllib.parse.urlparse(origin).netloc == request.host
+
+
+def _redirect(**params: str) -> web.HTTPSeeOther:
+    return web.HTTPSeeOther("/admin?" + urllib.parse.urlencode(params))
+
+
+def render_admin(links: LinkStore, guild: discord.Guild | None, ok: str = "", error: str = "") -> str:
+    rows = []
+    for sid, uid in sorted(links.links.items()):
+        member = guild.get_member(uid) if guild is not None else None
+        who = html.escape(str(member)) if member is not None else "—"
+        rows.append(
+            "<tr>"
+            f"<td><code>{html.escape(sid)}</code></td>"
+            f"<td>{who}<br><code>{uid}</code></td>"
+            '<td><form method="post" action="/admin/links/delete">'
+            f'<input type="hidden" name="steamid" value="{html.escape(sid)}">'
+            '<button class="del" type="submit">Удалить</button></form></td>'
+            "</tr>"
+        )
+    if not rows:
+        rows.append('<tr><td colspan="3">Пока нет привязок</td></tr>')
+
+    notices = ""
+    if ok:
+        notices += f'<div class="ok">{html.escape(ok)}</div>'
+    if error:
+        notices += f'<div class="err">{html.escape(error)}</div>'
+
+    return f"""<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dead Mute — привязки</title>
+<style>
+body{{font-family:system-ui,Segoe UI,Arial,sans-serif;background:#1e1f22;color:#e6e6e6;max-width:860px;margin:32px auto;padding:0 16px}}
+h1{{font-size:22px}} h2{{font-size:17px;margin-top:28px}}
+table{{width:100%;border-collapse:collapse;margin-top:8px}}
+th,td{{padding:8px;border-bottom:1px solid #3a3c42;text-align:left;vertical-align:middle}}
+code{{background:#2b2d31;padding:2px 5px;border-radius:4px}}
+input{{background:#2b2d31;border:1px solid #4a4d55;color:#e6e6e6;padding:8px;border-radius:6px;width:100%;box-sizing:border-box}}
+label{{display:block;margin:10px 0 4px;font-size:14px;color:#b5bac1}}
+button{{background:#5865f2;border:0;color:#fff;padding:9px 14px;border-radius:6px;cursor:pointer}}
+button.del{{background:#da373c;padding:4px 10px}}
+.ok{{background:#1f3d2b;border:1px solid #2d7a4f;padding:8px 12px;border-radius:6px;margin:12px 0}}
+.err{{background:#43222a;border:1px solid #a13c4e;padding:8px 12px;border-radius:6px;margin:12px 0}}
+form.add{{display:grid;grid-template-columns:1fr 1fr auto;gap:10px;align-items:end}}
+.note{{color:#b5bac1;font-size:13px}}
+</style>
+</head>
+<body>
+<h1>Dead Mute — привязки SteamID → Discord</h1>
+{notices}
+<h2>Добавить привязку</h2>
+<form class="add" method="post" action="/admin/links">
+  <div><label>SteamID64 (или STEAM_0:X:Y)</label><input name="steamid" required placeholder="76561198..."></div>
+  <div><label>Discord ID или &lt;@упоминание&gt;</label><input name="discord_id" required placeholder="123456789012345678"></div>
+  <div><button type="submit">Привязать</button></div>
+</form>
+<p class="note">SteamID64 игрока печатается в консоли GMod-сервера при смерти:
+<code>[dead_mute] Nick died (SteamID64 7656...)</code></p>
+<h2>Текущие привязки</h2>
+<table>
+<thead><tr><th>SteamID64</th><th>Discord</th><th></th></tr></thead>
+<tbody>{''.join(rows)}</tbody>
+</table>
+</body>
+</html>"""
+
+
+def create_app(client: discord.Client, coordinator: Coordinator, links: LinkStore) -> web.Application:
+    async def health_handler(request: web.Request) -> web.Response:
+        return web.json_response(
+            {
+                "ok": True,
+                "ready": client.is_ready(),
+                "muted": len(coordinator.muted),
+                "dead": len(coordinator.dead),
+                "links": len(links.links),
+            }
+        )
+
+    async def event_handler(request: web.Request) -> web.Response:
+        return await handle_event(request, client, coordinator)
+
+    async def admin_page(request: web.Request) -> web.Response:
+        denied = _check_admin(request)
+        if denied is not None:
+            return denied
+        page = render_admin(
+            links,
+            client.get_guild(GUILD_ID),
+            ok=request.query.get("ok", ""),
+            error=request.query.get("error", ""),
+        )
+        return web.Response(text=page, content_type="text/html")
+
+    async def admin_add(request: web.Request) -> web.Response:
+        denied = _check_admin(request)
+        if denied is not None:
+            return denied
+        if not _same_origin(request):
+            return web.Response(status=403, text="Forbidden")
+        form = await request.post()
+        sid = parse_steamid(str(form.get("steamid", "")))
+        if sid is None:
+            return _redirect(error="Неверный SteamID: нужен SteamID64 (17 цифр) или STEAM_0:X:Y")
+        uid = parse_discord_id(str(form.get("discord_id", "")))
+        if uid is None:
+            return _redirect(error="Неверный Discord ID: нужно число или упоминание <@123...>")
+
+        guild = client.get_guild(GUILD_ID)
+        if guild is None or not client.is_ready():
+            return _redirect(error="Бот ещё не подключился к Discord, попробуй через несколько секунд")
+        member = guild.get_member(uid)
+        if member is None:
+            try:
+                member = await guild.fetch_member(uid)
+            except discord.NotFound:
+                member = None
+            except discord.HTTPException as exc:
+                log.warning("Could not check Discord member %s: %s", uid, exc)
+                member = None
+        if member is None:
+            return _redirect(error=f"Пользователь Discord {uid} не найден на сервере")
+
+        links.set(sid, uid)
+        await coordinator.links_changed()
+        log.info("Linked SteamID %s -> Discord %s (%s)", sid, uid, member)
+        return _redirect(ok=f"Привязано: {sid} → {member} ({uid})")
+
+    async def admin_delete(request: web.Request) -> web.Response:
+        denied = _check_admin(request)
+        if denied is not None:
+            return denied
+        if not _same_origin(request):
+            return web.Response(status=403, text="Forbidden")
+        form = await request.post()
+        sid = parse_steamid(str(form.get("steamid", "")))
+        if sid is None or sid not in links.links:
+            return _redirect(error="Привязка не найдена")
+        links.remove(sid)
+        await coordinator.links_changed()
+        log.info("Removed link for SteamID %s", sid)
+        return _redirect(ok=f"Привязка удалена: {sid}")
+
+    app = web.Application(client_max_size=MAX_BODY)
+    app.router.add_get("/health", health_handler)
+    app.router.add_post("/event", event_handler)
+    app.router.add_get("/admin", admin_page)
+    app.router.add_post("/admin/links", admin_add)
+    app.router.add_post("/admin/links/delete", admin_delete)
+    return app
 
 
 async def main() -> None:
@@ -271,15 +597,17 @@ async def main() -> None:
     intents.voice_states = True
 
     client = discord.Client(intents=intents)
-    coordinator = Coordinator(client, GUILD_ID)
+    links = LinkStore(LINKS_FILE)
+    coordinator = Coordinator(client, GUILD_ID, links)
 
     @client.event
     async def on_ready() -> None:
         log.info(
-            "Discord ready as %s (guild %s%s)",
+            "Discord ready as %s (guild %s%s%s)",
             client.user,
             GUILD_ID,
             ", DRY_RUN" if DRY_RUN else "",
+            f", announce channel {CHANNEL_ID}" if CHANNEL_ID else "",
         )
         if coordinator.guild() is None:
             log.error("Guild %s not found: check GUILD_ID and that the bot is in the server", GUILD_ID)
@@ -295,18 +623,7 @@ async def main() -> None:
         except Exception:
             log.exception("Voice state handling failed for %s", member)
 
-    async def health_handler(request: web.Request) -> web.Response:
-        return web.json_response(
-            {"ok": True, "ready": client.is_ready(), "muted": len(coordinator.muted)}
-        )
-
-    async def event_handler(request: web.Request) -> web.Response:
-        return await handle_event(request, client, coordinator)
-
-    app = web.Application(client_max_size=MAX_BODY)
-    app.router.add_get("/health", health_handler)
-    app.router.add_post("/event", event_handler)
-
+    app = create_app(client, coordinator, links)
     runner = web.AppRunner(app)
     await runner.setup()
     site = web.TCPSite(runner, HOST, PORT)

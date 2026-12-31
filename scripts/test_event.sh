@@ -1,14 +1,19 @@
 #!/usr/bin/env bash
-# Usage: ./test_event.sh <url> <token> <discord_id> [dead|alive]
+# Sends the same snapshot the GMod addon sends.
+# Usage: ./test_event.sh <url> <token> <steamid64> [dead|alive]
 set -euo pipefail
 
 URL="${1:?url is required}"
 TOKEN="${2:?token is required}"
-ID="${3:?discord id is required}"
+STEAMID="${3:?steamid64 is required}"
 STATE="${4:-dead}"
 
-if [ "$STATE" = "alive" ]; then ALIVE=true; else ALIVE=false; fi
+if [ "$STATE" = "alive" ]; then
+  DEAD='[]'
+else
+  DEAD="[{\"steamid\":\"${STEAMID}\",\"name\":\"TestPlayer\"}]"
+fi
 
-printf '{"token":"%s","discord_id":"%s","alive":%s}\n' "$TOKEN" "$ID" "$ALIVE" \
+printf '{"token":"%s","dead":%s}\n' "$TOKEN" "$DEAD" \
   | curl -sS -X POST "$URL" -H "Content-Type: application/json" --data-binary @-
 echo

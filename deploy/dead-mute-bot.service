@@ -10,6 +10,7 @@ Group=deadmute
 WorkingDirectory=/opt/gmod-dead-mute/bot
 EnvironmentFile=/opt/gmod-dead-mute/deploy/.env
 Environment=STATE_FILE=/opt/gmod-dead-mute/data/state.json
+Environment=LINKS_FILE=/opt/gmod-dead-mute/data/links.json
 ExecStart=/opt/gmod-dead-mute/.venv/bin/python /opt/gmod-dead-mute/bot/bot.py
 Restart=always
 RestartSec=5
