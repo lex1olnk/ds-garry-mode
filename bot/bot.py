@@ -411,7 +411,12 @@ async def handle_event(
         raw_preview = re.sub(
             r'("token"\s*:\s*")[^"]*(")', r"\1***\2", raw[:500] if "raw" in locals() else ""
         )
-        log.warning("Bad /event request: %s | body=%r", exc, raw_preview)
+        log.warning(
+            "Bad /event request: %s | body=%r | headers=%r",
+            exc,
+            raw_preview,
+            {k: v for k, v in request.headers.items() if k.lower() != "authorization"},
+        )
         return web.json_response({"ok": False, "error": f"bad request: {exc}"}, status=400)
 
     if not client.is_ready():
