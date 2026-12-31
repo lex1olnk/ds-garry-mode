@@ -408,6 +408,10 @@ async def handle_event(
         if data.get("players") is not None:
             online = _parse_people(data.get("players"), "players")
     except (ValueError, KeyError, TypeError) as exc:
+        raw_preview = re.sub(
+            r'("token"\s*:\s*")[^"]*(")', r"\1***\2", raw[:500] if "raw" in locals() else ""
+        )
+        log.warning("Bad /event request: %s | body=%r", exc, raw_preview)
         return web.json_response({"ok": False, "error": f"bad request: {exc}"}, status=400)
 
     if not client.is_ready():
