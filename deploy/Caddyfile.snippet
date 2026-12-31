@@ -1,0 +1,9 @@
+# Добавь этот блок в конец /etc/caddy/Caddyfile (замени bot.example.com на свой поддомен):
+#   sudo nano /etc/caddy/Caddyfile
+#   sudo caddy validate --config /etc/caddy/Caddyfile
+#   sudo systemctl reload caddy
+# HTTPS-сертификат Caddy получит сам, если A-запись поддомена указывает на этот VPS.
+
+bot.example.com {
+    reverse_proxy 127.0.0.1:8080
+}

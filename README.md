@@ -8,7 +8,7 @@
   Если хосты меняются — папку один раз кладёт каждый, кто может хостить.
 - **Привязка SteamID → Discord** — через веб-админку на твоём домене: `https://bot.example.com/admin`.
 - **Канал `#garrysmod`** — бот пишет туда смерти и возрождения.
-- Бот — один Python-скрипт на VPS (`systemd` + `nginx`).
+- Бот — один Python-скрипт на VPS (`systemd`), HTTPS и проксирование — через уже стоящий на VPS `Caddy`.
 
 ## Структура
 
@@ -20,7 +20,7 @@ gmod-dead-mute/
 ├─ addon/dead_mute/lua/autorun/server/dead_mute.lua   # ставится только у хоста
 ├─ deploy/
 │  ├─ dead-mute-bot.service
-│  ├─ nginx.dead-mute.conf
+│  ├─ Caddyfile.snippet
 │  └─ .env.example
 └─ scripts/
    ├─ test_event.ps1
@@ -49,13 +49,13 @@ gmod-dead-mute/
 
 ## Шаг 2. VPS (Ubuntu/Debian)
 
-1. DNS: A-запись `bot.example.com` → IP VPS. Открой порты 80 и 443
-   (`sudo ufw allow 'Nginx Full'`, если используется ufw).
-2. Установка и настройка:
+1. DNS: A-запись `bot.example.com` → IP VPS. Порты 80 и 443 должны быть открыты
+   (`sudo ufw allow 'Caddy'`, если используется ufw).
+2. Установка и настройка (nginx не нужен — 80/443 уже занимает Caddy основного проекта):
 
    ```bash
    sudo apt update
-   sudo apt install -y python3 python3-venv git nginx certbot python3-certbot-nginx
+   sudo apt install -y python3 python3-venv git
 
    sudo git clone https://github.com/lex1olnk/ds-garry-mode.git /opt/gmod-dead-mute
    sudo useradd --system --home /opt/gmod-dead-mute --shell /usr/sbin/nologin deadmute
@@ -71,15 +71,23 @@ gmod-dead-mute/
    sudo chmod 600 /opt/gmod-dead-mute/deploy/.env
    ```
 
-3. nginx и HTTPS (замени `bot.example.com` на свой поддомен в конфиге):
+3. Caddy и HTTPS — добавь блок в конец `/etc/caddy/Caddyfile` (замени `bot.example.com` на свой поддомен):
+
+   ```
+   bot.example.com {
+       reverse_proxy 127.0.0.1:8080
+   }
+   ```
+
+   И примени:
 
    ```bash
-   sudo cp /opt/gmod-dead-mute/deploy/nginx.dead-mute.conf /etc/nginx/sites-available/dead-mute
-   sudo nano /etc/nginx/sites-available/dead-mute
-   sudo ln -sf /etc/nginx/sites-available/dead-mute /etc/nginx/sites-enabled/dead-mute
-   sudo nginx -t && sudo systemctl reload nginx
-   sudo certbot --nginx -d bot.example.com
+   sudo caddy validate --config /etc/caddy/Caddyfile
+   sudo systemctl reload caddy
    ```
+
+   Сертификат Caddy получит сам. Если Caddy ещё не установлен — сначала `apt install caddy`
+   (он один занимает 80/443), nginx-вариант не нужен.
 
 4. Сервис бота:
 
