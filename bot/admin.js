@@ -52,7 +52,6 @@
     toasts: byId("toasts")
   };
 
-  var WIRE_COLORS = ["#ff6b6b", "#4fd1c5", "#ffd166", "#7aa2ff", "#c792ea", "#7ee787", "#ff9f6b", "#f472b6"];
   var MOBILE_QUERY = window.matchMedia ? window.matchMedia("(max-width: 700px)") : { matches: false };
   var STORAGE_KEY = "deadmute.voiceFilter";
   var TABS = ["link", "links", "settings"];
@@ -129,13 +128,6 @@
     var chars = Array.from(parts[0]).slice(0, 2);
     if (parts.length > 1 && parts[1]) chars = [Array.from(parts[0])[0], Array.from(parts[1])[0]];
     return chars.join("").toUpperCase();
-  }
-
-  function paletteClass(id) {
-    var sum = 0;
-    var text = str(id);
-    for (var i = 0; i < text.length; i++) sum += text.charCodeAt(i);
-    return "pal-" + (sum % 6);
   }
 
   function safeAvatar(url) {
@@ -284,7 +276,7 @@
     el.classList.toggle("linked", item.linkedUid != null);
     el.classList.toggle("selected", isSelected("game", sid));
     refs.status.className = "badge badge-status " + (item.dead ? "badge-dead" : "badge-alive");
-    setText(refs.status, item.dead ? "☠ мёртв" : "жив");
+    setText(refs.status, item.dead ? "мёртв" : "жив");
     refs.muted.hidden = !item.muted;
     if (item.linkedUid != null) {
       refs.linked.hidden = false;
@@ -351,10 +343,6 @@
     var name = str(person.display_name || person.name) || uid;
     el.dataset.key = "v:" + uid;
     el.dataset.uid = uid;
-    if (!refs.avatar.dataset.palette) {
-      refs.avatar.dataset.palette = "1";
-      refs.avatar.classList.add(paletteClass(uid));
-    }
     setText(refs.name, name);
     setText(refs.id, uid);
     el.classList.toggle("linked", item.linkedSid != null);
@@ -773,15 +761,6 @@
     );
   }
 
-  function wireColor(sid, uid) {
-    var text = str(sid) + ":" + str(uid);
-    var hash = 0;
-    for (var i = 0; i < text.length; i++) {
-      hash = ((hash << 5) - hash + text.charCodeAt(i)) | 0;
-    }
-    return WIRE_COLORS[Math.abs(hash) % WIRE_COLORS.length];
-  }
-
   function renderWires() {
     var svg = els.wires;
     if (activeTab !== "link" || MOBILE_QUERY.matches) {
@@ -818,7 +797,7 @@
         wireAnimated.add(key);
       }
       parts.push(
-        '<g class="wire-group" style="color:' + wireColor(sid, uid) + '" data-sid="' + esc(sid) + '" data-uid="' + esc(uid) + '">' +
+        '<g class="wire-group" data-sid="' + esc(sid) + '" data-uid="' + esc(uid) + '">' +
           '<path class="wire-hit" d="' + d + '"></path>' +
           '<path class="wire-visible' + (isNew ? " is-new" : "") + '" pathLength="1" d="' + d + '"></path>' +
         "</g>"
@@ -844,7 +823,7 @@
   // --- rendering: links table ------------------------------------------------------------------
 
   function tableAvatarHtml(name, person, game) {
-    var cls = "avatar " + (game ? "avatar-game" : "voice-avatar " + paletteClass(person && person.id ? person.id : name));
+    var cls = "avatar " + (game ? "avatar-game" : "voice-avatar");
     var url = safeAvatar(person && person.avatar);
     return (
       '<div class="' + cls + '">' +
