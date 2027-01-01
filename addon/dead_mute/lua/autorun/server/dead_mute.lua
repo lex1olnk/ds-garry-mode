@@ -17,10 +17,10 @@ if not SERVER then return end
 
 local CONFIG = {
     -- Адрес приёма событий на твоём сервере:
-    BOT_URL = "https://bot.example.com/event",
+    BOT_URL = "https://bot.ulmixcup.online/event",
 
     -- Тот же секрет, что AUTH_TOKEN в deploy/.env
-    AUTH_TOKEN = "change-me",
+    AUTH_TOKEN = "change-me-to-a-long-random-string",
 
     -- Как часто отправлять полный снимок, пока сервер запущен (секунды).
     HEARTBEAT = 10,
