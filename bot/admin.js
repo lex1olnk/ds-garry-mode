@@ -18,17 +18,12 @@
     voiceFilter: byId("voice-filter"),
     manualOpen: byId("manual-open"),
     manualOpen2: byId("manual-open-2"),
-    gameOffline: byId("game-offline"),
-    gameOfflineText: byId("game-offline-text"),
     board: byId("board"),
     wires: byId("wires"),
-    gameColSub: byId("game-col-sub"),
     gameCount: byId("game-count"),
     gameList: byId("game-list"),
-    voiceColSub: byId("voice-col-sub"),
     voiceCount: byId("voice-count"),
     voiceList: byId("voice-list"),
-    linkHint: byId("link-hint"),
     linksTableWrap: byId("links-table-wrap"),
     linksBody: byId("links-body"),
     linksEmpty: byId("links-empty"),
@@ -55,7 +50,6 @@
   var MOBILE_QUERY = window.matchMedia ? window.matchMedia("(max-width: 700px)") : { matches: false };
   var STORAGE_KEY = "deadmute.voiceFilter";
   var TABS = ["link", "links", "settings"];
-  var DEFAULT_HINT = "Потяни провод от розетки игрока к розетке участника голоса. Или нажми на карточку игрока, затем на карточку в Discord. Клик по проводу убирает привязку.";
   var WIRE_TTL_MS = 2000;
 
   var ICONS = {
@@ -201,8 +195,8 @@
     return !!(selection && selection.side === side && selection.id === String(id));
   }
 
-  function emptyState(icon, title, text) {
-    return '<div class="empty-state">' + icon + "<strong>" + esc(title) + "</strong><span>" + esc(text) + "</span></div>";
+  function emptyState(icon, title) {
+    return '<div class="empty-state">' + icon + "<strong>" + esc(title) + "</strong></div>";
   }
 
   // --- cards: DOM creation / in-place update ---------------------------------------------------
@@ -239,7 +233,10 @@
       "card player-card",
       '<div class="avatar avatar-game"><span class="avatar-text"></span></div>' +
         '<div class="card-body">' +
-          '<div class="card-name"></div>' +
+          '<div class="card-top">' +
+            '<div class="card-name"></div>' +
+            '<button type="button" class="unlink-mini" data-unlink hidden aria-label="Удалить привязку" title="Удалить привязку">×</button>' +
+          "</div>" +
           '<div class="card-id"></div>' +
           '<div class="card-badges">' +
             '<span class="badge badge-status"></span>' +
@@ -247,7 +244,6 @@
             '<span class="badge badge-linked" hidden></span>' +
           "</div>" +
         "</div>" +
-        '<button type="button" class="unlink-mini" data-unlink hidden aria-label="Удалить привязку" title="Удалить привязку">×</button>' +
         '<button type="button" class="socket" data-side="game" aria-label="Розетка игрока" title="Потянуть провод к участнику голоса"></button>'
     );
     el.tabIndex = 0;
@@ -308,17 +304,19 @@
       '<button type="button" class="socket" data-side="voice" aria-label="Розетка участника голоса" title="Потянуть провод к игроку"></button>' +
         '<div class="avatar"><span class="avatar-text"></span></div>' +
         '<div class="card-body">' +
-          '<div class="card-name"></div>' +
+          '<div class="card-top">' +
+            '<div class="card-name"></div>' +
+            '<button type="button" class="unlink-mini" data-unlink hidden aria-label="Удалить привязку" title="Удалить привязку">×</button>' +
+          "</div>" +
           '<div class="card-id"></div>' +
           '<div class="card-badges">' +
-            '<span class="badge badge-channel" hidden></span>' +
-            '<span class="badge badge-muted" hidden>мут</span>' +
-            '<span class="badge badge-deaf" hidden>звук выкл</span>' +
             '<span class="badge badge-linked" hidden></span>' +
             '<span class="badge badge-dim badge-unlinked">не привязан</span>' +
+            '<span class="badge badge-muted" hidden>мут</span>' +
+            '<span class="badge badge-deaf" hidden>звук выкл</span>' +
+            '<span class="badge badge-channel" hidden></span>' +
           "</div>" +
-        "</div>" +
-        '<button type="button" class="unlink-mini" data-unlink hidden aria-label="Удалить привязку" title="Удалить привязку">×</button>'
+        "</div>"
     );
     el.tabIndex = 0;
     el._refs = {
@@ -536,19 +534,16 @@
       visibleVoiceEls = new Map();
       reconcileCards(
         els.gameList, [], createPlayerCard, updatePlayerCard,
-        "loading", emptyState(ICONS.loading, "Загрузка…", "Подключаемся к боту и Discord.")
+        "loading", emptyState(ICONS.loading, "Загрузка…")
       );
       reconcileCards(
         els.voiceList, [], createVoiceCard, updateVoiceCard,
-        "loading", emptyState(ICONS.loading, "Загрузка…", "Подключаемся к боту и Discord.")
+        "loading", emptyState(ICONS.loading, "Загрузка…")
       );
       setText(els.gameCount, "0");
       setText(els.voiceCount, "0");
       els.gameCount.removeAttribute("title");
       els.voiceCount.removeAttribute("title");
-      setText(els.gameColSub, "Кто сейчас на сервере");
-      setText(els.voiceColSub, "Участники выбранного канала");
-      els.gameOffline.hidden = true;
       buildVoiceFilterOptions([]);
       return;
     }
@@ -610,24 +605,17 @@
       });
     });
 
-    var stale = formatSeconds(state.game.stale_seconds);
     var gameEmptySig;
     var gameEmptyHtml;
     if (!state.game.fresh) {
       gameEmptySig = "offline";
-      gameEmptyHtml = emptyState(
-        ICONS.offline, "Сервер игры не на связи",
-        "Нет событий от аддона дольше " + stale + " с. Как только хост создаст карту и зайдёт в игру, игроки появятся здесь."
-      );
+      gameEmptyHtml = emptyState(ICONS.offline, "Сервер игры не на связи");
     } else if (!players.length) {
       gameEmptySig = "no-players";
-      gameEmptyHtml = emptyState(
-        ICONS.gamepad, "На сервере пока никого",
-        "Игроки появятся здесь, когда хост создаст карту и подключится."
-      );
+      gameEmptyHtml = emptyState(ICONS.gamepad, "На сервере пока никого");
     } else if (!gameItems.length) {
       gameEmptySig = "search";
-      gameEmptyHtml = emptyState(ICONS.search, "Никого не нашлось", "Попробуй изменить запрос или очисти поиск.");
+      gameEmptyHtml = emptyState(ICONS.search, "Никого не нашлось");
     } else {
       gameEmptySig = "cards";
       gameEmptyHtml = "";
@@ -638,21 +626,18 @@
     if (!state.ready || !state.guild.available) {
       voiceEmptySig = "discord";
       voiceEmptyHtml = state.ready
-        ? emptyState(ICONS.discord, "Discord-сервер не найден", "Проверь GUILD_ID и что бот приглашён на сервер.")
-        : emptyState(ICONS.discord, "Discord запускается", "Бот ещё подключается к Discord. Участники появятся через несколько секунд.");
+        ? emptyState(ICONS.discord, "Discord-сервер не найден")
+        : emptyState(ICONS.discord, "Discord запускается");
     } else if (!totalVoice) {
       voiceEmptySig = "no-voice";
-      voiceEmptyHtml = emptyState(
-        ICONS.voice, "В голосовых каналах никого",
-        "Заходи в голосовой канал — участники появятся здесь автоматически."
-      );
+      voiceEmptyHtml = emptyState(ICONS.voice, "В голосовых каналах никого");
     } else if (!voiceItems.length) {
       if (q) {
         voiceEmptySig = "search";
-        voiceEmptyHtml = emptyState(ICONS.search, "Никого не нашлось", "Попробуй изменить запрос или очисти поиск.");
+        voiceEmptyHtml = emptyState(ICONS.search, "Никого не нашлось");
       } else {
         voiceEmptySig = "empty-channel";
-        voiceEmptyHtml = emptyState(ICONS.voice, "В этом канале никого", "Выбери другой голосовой канал или «Все каналы».");
+        voiceEmptyHtml = emptyState(ICONS.voice, "В этом канале никого");
       }
     } else {
       voiceEmptySig = "cards";
@@ -675,23 +660,6 @@
     els.gameCount.title = countLabel(players.length, "игрок", "игрока", "игроков");
     setText(els.voiceCount, String(voiceItems.length));
     els.voiceCount.title = countLabel(voiceItems.length, "участник", "участника", "участников");
-    if (q) setText(els.gameColSub, "Найдено: " + countLabel(gameItems.length, "игрок", "игрока", "игроков"));
-    else setText(els.gameColSub, "Кто сейчас на сервере");
-
-    if (selectedVoiceChannel === "all") {
-      setText(els.voiceColSub, "Все голосовые каналы");
-    } else {
-      var selectedChannel = allVoiceChannels.filter(function (ch) { return ch.id === selectedVoiceChannel; })[0];
-      setText(els.voiceColSub, selectedChannel ? selectedChannel.name : "Голосовой канал");
-    }
-
-    els.gameOffline.hidden = state.game.fresh;
-    if (!state.game.fresh) {
-      setText(
-        els.gameOfflineText,
-        "Сервер игры не на связи: нет событий дольше " + stale + " с. Мут с игроков снят."
-      );
-    }
 
     if (selection) {
       var exists = selection.side === "game"
@@ -707,26 +675,6 @@
     renderWires();
   }
 
-  function updateHint() {
-    if (!selection) {
-      setText(els.linkHint, DEFAULT_HINT);
-      els.linkHint.classList.remove("is-selected");
-      return;
-    }
-    if (selection.side === "game") {
-      setText(
-        els.linkHint,
-        "Выбран игрок " + playerLabel(selection.id) + ". Нажми на участника голоса в Discord, чтобы связать, или потяни провод от его розетки."
-      );
-    } else {
-      setText(
-        els.linkHint,
-        "Выбран участник " + memberLabel(selection.id) + ". Нажми на игрока в лобби GMod, чтобы связать."
-      );
-    }
-    els.linkHint.classList.add("is-selected");
-  }
-
   function syncSelection() {
     visiblePlayerEls.forEach(function (el, sid) {
       el.classList.toggle("selected", isSelected("game", sid));
@@ -734,7 +682,6 @@
     visibleVoiceEls.forEach(function (el, uid) {
       el.classList.toggle("selected", isSelected("voice", uid));
     });
-    updateHint();
   }
 
   // --- rendering: wires ------------------------------------------------------------------------

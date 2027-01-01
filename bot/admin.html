@@ -14,10 +14,7 @@
 <a class="skip-link" href="#main">К содержанию</a>
 <div class="app">
   <header class="topbar">
-    <div class="brand">
-      <h1 class="brand-title">Dead Mute</h1>
-      <p class="brand-sub">Связывание игроков GMod с голосом Discord</p>
-    </div>
+    <h1 class="brand-title">Dead Mute</h1>
     <div class="status-row" aria-label="Состояние">
       <span id="pill-sse" class="pill pill-wait"><i></i><span>Подключение…</span></span>
       <span id="pill-game" class="pill pill-wait"><i></i><span>GMod…</span></span>
@@ -41,57 +38,41 @@
     <section id="panel-link" class="panel" role="tabpanel" aria-labelledby="tab-btn-link">
       <div class="toolbar">
         <label class="field search-field">
-          <span class="field-label">Поиск</span>
+          <span class="visually-hidden">Поиск</span>
           <span class="input-wrap">
             <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5" fill="none" stroke="currentColor" stroke-width="2"/><path d="m16 16 4.5 4.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
             <input id="search" type="search" placeholder="Ник, SteamID или Discord ID" autocomplete="off" spellcheck="false">
           </span>
         </label>
         <label class="field">
-          <span class="field-label">Голосовой канал Discord</span>
+          <span class="visually-hidden">Голосовой канал Discord</span>
           <select id="voice-filter"></select>
         </label>
         <button type="button" id="manual-open" class="btn btn-secondary">Ввести вручную</button>
-      </div>
-
-      <div id="game-offline" class="banner banner-offline" role="status" hidden>
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 8v5m0 3.5v.1M10.3 4.9 3.2 17.2A2 2 0 0 0 4.9 20h14.2a2 2 0 0 0 1.7-2.8L13.7 4.9a2 2 0 0 0-3.4 0Z" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
-        <span id="game-offline-text">Сервер игры не на связи.</span>
       </div>
 
       <div id="board" class="board">
         <svg id="wires" class="wires" aria-hidden="true"></svg>
         <section class="column" aria-labelledby="game-col-title">
           <header class="column-head">
-            <div>
-              <h2 id="game-col-title">Лобби GMod</h2>
-              <p class="column-sub" id="game-col-sub">Кто сейчас на сервере</p>
-            </div>
+            <h2 id="game-col-title">Лобби GMod</h2>
             <span id="game-count" class="count">0</span>
           </header>
           <div id="game-list" class="card-list" aria-live="polite"></div>
         </section>
         <section class="column" aria-labelledby="voice-col-title">
           <header class="column-head">
-            <div>
-              <h2 id="voice-col-title">Голос Discord</h2>
-              <p class="column-sub" id="voice-col-sub">Участники выбранного канала</p>
-            </div>
+            <h2 id="voice-col-title">Голос Discord</h2>
             <span id="voice-count" class="count">0</span>
           </header>
           <div id="voice-list" class="card-list" aria-live="polite"></div>
         </section>
       </div>
-
-      <p id="link-hint" class="hint">Потяни провод от розетки игрока к розетке участника голоса. Или нажми на карточку игрока, затем на карточку в Discord. Клик по проводу убирает привязку.</p>
     </section>
 
     <section id="panel-links" class="panel" role="tabpanel" aria-labelledby="tab-btn-links" hidden>
       <div class="panel-head">
-        <div>
-          <h2>Все привязки</h2>
-          <p class="panel-sub">Один SteamID связан только с одним Discord-пользователем, и наоборот. Новый провод может заменить старую привязку.</p>
-        </div>
+        <h2>Все привязки</h2>
         <button type="button" class="btn btn-secondary" id="manual-open-2">Ввести вручную</button>
       </div>
       <div id="links-table-wrap" class="table-wrap">
@@ -101,29 +82,23 @@
         </table>
       </div>
       <div id="links-empty" class="empty-block" hidden>
-        <svg viewBox="0 0 48 48" aria-hidden="true"><path d="M14 24h20M18 18l-6 6 6 6M30 18l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
         <p>Пока нет привязок</p>
-        <span>Свяжи игрока с участником голоса на вкладке «Связывание» или введи ID вручную.</span>
       </div>
     </section>
 
     <section id="panel-settings" class="panel" role="tabpanel" aria-labelledby="tab-btn-settings" hidden>
       <div class="panel-head">
-        <div>
-          <h2>Настройки</h2>
-          <p class="panel-sub">Применяются сразу, перезапуск бота не нужен.</p>
-        </div>
+        <h2>Настройки</h2>
       </div>
-      <form id="settings-form" class="settings-card" novalidate>
-        <label class="field">
-          <span class="field-label">Канал для уведомлений о смертях и возрождениях</span>
-          <select id="announce-channel"></select>
-        </label>
-        <p class="field-help" id="announce-help">Выбери текстовый канал, куда бот будет писать «умер» и «возродился». Если оставить пустым, используется <code>CHANNEL_ID</code> из настроек запуска, а без него уведомления не отправляются.</p>
-        <div class="settings-actions">
-          <button type="submit" class="btn btn-primary" id="settings-save">Сохранить канал</button>
-          <span id="settings-status" class="settings-status" role="status"></span>
+      <form id="settings-form" class="settings-form" novalidate>
+        <div class="settings-row">
+          <label class="field">
+            <span class="field-label">Канал уведомлений</span>
+            <select id="announce-channel"></select>
+          </label>
+          <button type="submit" class="btn btn-primary" id="settings-save">Сохранить</button>
         </div>
+        <span id="settings-status" class="settings-status" role="status"></span>
       </form>
     </section>
   </main>
@@ -141,14 +116,13 @@
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
       </button>
     </div>
-    <p class="modal-text">Для игрока или участника, которых сейчас нет в списках. SteamID можно взять из консоли GMod или из прошлых привязок.</p>
     <form id="manual-form" novalidate>
       <label class="field">
         <span class="field-label">SteamID64 или STEAM_0:X:Y</span>
         <input id="manual-steamid" name="steamid" required autocomplete="off" placeholder="76561198000000000" spellcheck="false">
       </label>
       <label class="field">
-        <span class="field-label">Discord ID или упоминание &lt;@ID&gt;</span>
+        <span class="field-label">Discord ID или &lt;@ID&gt;</span>
         <input id="manual-discord" name="discord_id" list="manual-discord-list" required autocomplete="off" placeholder="123456789012345678" spellcheck="false">
       </label>
       <datalist id="manual-discord-list"></datalist>
